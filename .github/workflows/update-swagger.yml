@@ -11,24 +11,45 @@ jobs:
       - uses: actions/checkout@v7
       - name: Get Latest Swagger UI Release
         id: swagger-ui
+        env:
+          GH_TOKEN: ${{ github.server_url == 'https://github.com' && github.token || '' }}
         run: |
-          release_tag=$(curl -sL https://api.github.com/repos/swagger-api/swagger-ui/releases/latest | jq -r ".tag_name")
-          echo "release_tag=$release_tag" >> $GITHUB_OUTPUT
+          if ! release=$(curl --fail --silent --show-error --location \
+            ${GH_TOKEN:+--header "Authorization: Bearer $GH_TOKEN"} \
+            https://api.github.com/repos/swagger-api/swagger-ui/releases/latest); then
+            echo "::error::Failed to fetch the latest Swagger UI release."
+            exit 1
+          fi
+          if ! release_tag=$(jq -er '.tag_name | select(type == "string" and length > 0 and (test("[^a-zA-Z0-9._-]") | not))' <<< "$release"); then
+            echo "::error::The latest Swagger UI release response did not contain a valid tag."
+            exit 1
+          fi
+          echo "release_tag=$release_tag" >> "$GITHUB_OUTPUT"
           current_tag=$(<swagger-ui.version)
-          echo "current_tag=$current_tag" >> $GITHUB_OUTPUT
+          echo "current_tag=$current_tag" >> "$GITHUB_OUTPUT"
       - name: Update Swagger UI
         if: steps.swagger-ui.outputs.current_tag != steps.swagger-ui.outputs.release_tag
         env:
+          GH_TOKEN: ${{ github.server_url == 'https://github.com' && github.token || '' }}
           RELEASE_TAG: ${{ steps.swagger-ui.outputs.release_tag }}
           SWAGGER_YAML: "swagger.yaml"
         run: |
-          # Delete the dist directory and index.html
+          temp_dir=$(mktemp -d)
+          trap 'rm -rf -- "$temp_dir"' EXIT
+          archive="$temp_dir/swagger-ui.tar.gz"
+          if ! curl --fail --silent --show-error --location \
+            ${GH_TOKEN:+--header "Authorization: Bearer $GH_TOKEN"} \
+            --output "$archive" "https://api.github.com/repos/swagger-api/swagger-ui/tarball/$RELEASE_TAG"; then
+            echo "::error::Failed to download the Swagger UI archive for $RELEASE_TAG."
+            exit 1
+          fi
+          # Extract the distribution before replacing the published files.
+          archive_entries=$(tar -tzf "$archive")
+          archive_root=${archive_entries%%/*}
+          tar -xzf "$archive" -C "$temp_dir" --strip-components=1 "$archive_root/dist"
+          # Replace the dist directory and index.html
           rm -fr dist index.html
-          # Download the release
-          curl -sL -o $RELEASE_TAG https://api.github.com/repos/swagger-api/swagger-ui/tarball/$RELEASE_TAG
-          # Extract the dist directory
-          tar -xzf $RELEASE_TAG --strip-components=1 $(tar -tzf $RELEASE_TAG | head -1 | cut -f1 -d"/")/dist
-          rm $RELEASE_TAG
+          mv "$temp_dir/dist" .
           # Move index.html to the root
           mv dist/index.html .
           # Fix references in dist/swagger-initializer and index.html
@@ -37,7 +58,7 @@ jobs:
           sed -i "s|src=\"./|src=\"dist/|g" index.html
           sed -i "s|href=\"index|href=\"dist/index|g" index.html
           # Update current release
-          echo ${{ steps.swagger-ui.outputs.release_tag }} > swagger-ui.version
+          echo "$RELEASE_TAG" > swagger-ui.version
       - name: Create Pull Request
         uses: peter-evans/create-pull-request@v8
         with:
